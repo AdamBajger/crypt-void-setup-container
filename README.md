@@ -146,8 +146,12 @@ Two parallel workflows build the image:
   builds `void-installer:ci` from the `Dockerfile`, runs it `--privileged`
   against the mounted `config/`, `scripts/`, `tools/`, `binaries/` and an
   empty `output/`, verifies the produced raw image with `parted` and `file`,
-  compresses it with `zstd -19 -T0`, and uploads
-  `void-image-container-<sha>` (image + logs, 14-day retention).
+  compresses it with `zstd -10 --long=27 -T0`, and uploads the
+  `voidlinux_fde_<arch>_<ts>.img.zst` file directly as an unzipped artifact
+  (plus a `void-image-container-logs-<sha>` artifact; 14-day retention).
+  On `v*` tag pushes, or `workflow_dispatch` with `release: true`, it also
+  publishes the image as a GitHub (pre)release asset, split into <2 GiB
+  `.part-NN` chunks when needed.
 
 - `.github/workflows/build-image-qemu.yml` — `workflow_dispatch` only.
   Installs `qemu-system-x86`, `qemu-utils`, `ovmf`, `xorriso`, `expect`,
@@ -165,9 +169,10 @@ Two parallel workflows build the image:
 ### Downloading the artifact
 
 Open the repository on GitHub, go to the **Actions** tab, pick the latest
-run of the workflow you want, and download the
-`void-image-container-<sha>` (or `void-image-qemu-<sha>`) artifact from the
-run summary page.
+run of `build-image-container`, and download the `voidlinux_fde_*.img.zst`
+artifact (the run summary links it directly). Alternatively grab it from
+**Releases**; if it is split, reassemble with
+`cat <name>.part-* > <name>` and check `sha256sum -c <name>.sha256`.
 
 ### Flashing to USB
 

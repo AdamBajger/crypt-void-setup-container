@@ -4,9 +4,10 @@
 #
 # The image keeps /boot inside the LUKS volume with GRUB_ENABLE_CRYPTODISK=y,
 # so the passphrase is asked twice: once by GRUB (to read /boot) and again by
-# the dracut crypt module (to mount root). Reaching the *first* prompt already
+# the dracut crypt module (to mount root). Success requires the installed
+# system to reach runit stage 2; reaching the *first* prompt alone
 # proves firmware -> GRUB -> cryptodisk works — the exact thing the container
-# build cannot demonstrate. Answering both lets us go all the way to userspace.
+# build cannot demonstrate, but is no longer sufficient to pass.
 #
 # Env:
 #   QX_QEMU     full qemu command (OVMF, boot from the raw disk, serial stdio)
@@ -25,6 +26,7 @@ log_user 1
 eval spawn $qemu
 
 set saw_prompt 0
+set saw_init 0
 set sends 0
 
 set timeout $total_to
@@ -42,25 +44,33 @@ expect {
         send "$luks\r"
         exp_continue
     }
-    # Got past decryption into real userspace.
-    -re {(?i)(welcome to void|runit:|sddm|login:|systemd-logind|seatd|EXT4-fs.*mounted filesystem)} {
-        send_user "\n\[qemu-verify] OK: reached userspace.\n"
+    # Strict success: runit on the installed system finished stage 1 (core
+    # services: fsck, fstab mounts incl. the ESP, swap) and entered stage 2,
+    # where services/getty start. "login:" covers a serial getty if enabled.
+    -re {(?i)(runit: enter stage: 2|login:)} {
+        send_user "\n\[qemu-verify] OK: reached runit stage 2 (userspace).\n"
         exit 0
     }
+    # Progress markers only (logged, not success): the installed system's init
+    # started, i.e. LUKS unlock + root mount worked.
+    -re {(?i)runit: [^\r\n]*booting} {
+        set saw_init 1
+        exp_continue
+    }
     timeout {
+        if {$saw_init} {
+            send_user "\n\[qemu-verify] FAIL: init started but stage 2 not reached before idle timeout\n"
+            exit 4
+        }
         if {$saw_prompt} {
-            send_user "\n\[qemu-verify] PASS (boot+decrypt reached; no userspace token before idle timeout).\n"
-            exit 0
+            send_user "\n\[qemu-verify] FAIL: passphrase sent but installed system never started init\n"
+            exit 4
         }
         send_user "\n\[qemu-verify] FAIL: never reached the LUKS passphrase prompt\n"
         exit 2
     }
     eof {
-        if {$saw_prompt} {
-            send_user "\n\[qemu-verify] PASS (boot+decrypt reached; VM exited).\n"
-            exit 0
-        }
-        send_user "\n\[qemu-verify] FAIL: VM exited before the passphrase prompt\n"
+        send_user "\n\[qemu-verify] FAIL: VM exited before userspace (prompt seen: $saw_prompt, init seen: $saw_init)\n"
         exit 2
     }
 }

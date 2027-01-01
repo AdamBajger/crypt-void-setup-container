@@ -41,7 +41,7 @@ if [[ ! -s "${LOGFILE}" ]]; then
 fi
 
 if [[ "${rc}" -eq 0 ]]; then
-    echo "[verify] OK: image booted past LUKS decryption."
+    echo "[verify] OK: image booted through LUKS unlock to runit stage 2."
 else
     echo "[verify] FAIL: verify VM did not reach the expected boot state (rc=${rc})." >&2
 fi

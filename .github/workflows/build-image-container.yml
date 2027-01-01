@@ -27,7 +27,12 @@ defaults:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 120
+    env:
+      # Fallbacks are public, non-secret values: set repo secrets for a real install.
+      LUKS_PASSWORD: ${{ secrets.LUKS_PASSWORD || 'ci-luks-password-not-secret' }}
+      ROOT_PASSWORD: ${{ secrets.ROOT_PASSWORD || 'ci-root-password-not-secret' }}
+      USER_PASSWORD: ${{ secrets.USER_PASSWORD || 'ci-user-password-not-secret' }}
 
     steps:
       - name: Checkout
@@ -46,7 +51,11 @@ jobs:
             sed \
             parted \
             file \
-            zstd
+            zstd \
+            qemu-system-x86 \
+            ovmf \
+            expect
+          if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; fi
 
       - name: Cache fetched binaries
         uses: actions/cache@v6
@@ -78,9 +87,9 @@ jobs:
             -v "$PWD/tools:/tools:ro" \
             -v "$PWD/output:/output" \
             --device /dev/loop-control \
-            -e LUKS_PASSWORD="${{ secrets.LUKS_PASSWORD || 'ci-luks-password-not-secret' }}" \
-            -e ROOT_PASSWORD="${{ secrets.ROOT_PASSWORD || 'ci-root-password-not-secret' }}" \
-            -e USER_PASSWORD="${{ secrets.USER_PASSWORD || 'ci-user-password-not-secret' }}" \
+            -e LUKS_PASSWORD \
+            -e ROOT_PASSWORD \
+            -e USER_PASSWORD \
             void-installer:ci 2>&1 | tee logs/installer.log
 
       - name: Locate produced image
@@ -109,6 +118,13 @@ jobs:
             echo "Expected at least 2 partitions (ESP + LUKS), got ${part_count}" >&2
             exit 1
           fi
+
+      # Boots the exact image that gets published under OVMF (UEFI), types the
+      # LUKS passphrase at GRUB + dracut, and waits for userspace. The disk is
+      # attached with snapshot=on, so the image itself is left untouched.
+      - name: Boot-test image under QEMU/OVMF
+        run: |
+          bash tools/qemu-verify-boot.sh '${{ steps.locate.outputs.image }}' logs/verify-boot.log 300 "${LUKS_PASSWORD}"
 
       - name: Compress image with zstd
         run: |

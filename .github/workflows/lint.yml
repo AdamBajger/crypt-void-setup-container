@@ -1,0 +1,30 @@
+name: lint
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      # Fast feedback (~30 s) before the ~50 min image build finishes.
+      - name: shellcheck (errors only)
+        run: |
+          shellcheck --version
+          shellcheck -S error -x scripts/*.sh tools/*.sh build.sh scripts/firstboot-runit-run
+
+      - name: actionlint
+        run: |
+          curl -fsSL https://github.com/rhysd/actionlint/releases/download/v1.7.7/actionlint_1.7.7_linux_amd64.tar.gz \
+            | tar xz actionlint
+          ./actionlint -color

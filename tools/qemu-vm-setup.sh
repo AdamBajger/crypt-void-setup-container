@@ -179,7 +179,9 @@ run_verify_vm() {
     _qemu_log "  serial log: ${logfile}"
 
     local cmd="qemu-system-x86_64 ${accel} -m ${QEMU_RAM} -smp ${QEMU_VCPUS} ${ovmf}"
-    cmd+=" -drive if=virtio,format=raw,file=${disk},cache=none,discard=unmap"
+    # snapshot=on: guest writes go to a throwaway overlay, so verifying never
+    # mutates (e.g. runs firstboot on) the image that gets published.
+    cmd+=" -drive if=virtio,format=raw,file=${disk},cache=none,discard=unmap,snapshot=on"
     cmd+=" -boot order=c,menu=off"
     cmd+=" -netdev user,id=n0 -device virtio-net-pci,netdev=n0"
     cmd+=" -display none -serial stdio -monitor none -no-reboot"

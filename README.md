@@ -139,6 +139,9 @@ Both CI workflows cache `binaries/` keyed on the hash of `tools/fetch-binaries.s
 
 Two parallel workflows build the image:
 
+(`.github/workflows/lint.yml` runs `shellcheck -S error` + `actionlint` on
+every push/PR for fast feedback.)
+
 - `.github/workflows/build-image-container.yml` — privileged Docker pipeline.
   Runs on push to `main`/`master`, on PRs, and on `workflow_dispatch`.
   Installs host tools (`jq`, `gpg`, `xz-utils`, `curl`, `zstd`, `parted`,
@@ -146,6 +149,9 @@ Two parallel workflows build the image:
   builds `void-installer:ci` from the `Dockerfile`, runs it `--privileged`
   against the mounted `config/`, `scripts/`, `tools/`, `binaries/` and an
   empty `output/`, verifies the produced raw image with `parted` and `file`,
+  boot-tests that exact image under QEMU/OVMF (types the LUKS passphrase at
+  GRUB + dracut, waits for userspace; disk attached `snapshot=on` so the
+  image is not modified),
   compresses it with `zstd -10 --long=27 -T0`, and uploads the
   `voidlinux_fde_<arch>_<ts>.img.zst` file directly as an unzipped artifact
   (plus a `void-image-container-logs-<sha>` artifact; 14-day retention).

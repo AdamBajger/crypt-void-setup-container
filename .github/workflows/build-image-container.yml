@@ -160,6 +160,7 @@ jobs:
 
       - name: Job summary
         run: |
+          # shellcheck disable=SC2016  # backticks below are literal markdown
           {
             echo "## Void Linux FDE image"
             echo

@@ -47,7 +47,7 @@ expect {
     # Strict success: runit on the installed system finished stage 1 (core
     # services: fsck, fstab mounts incl. the ESP, swap) and entered stage 2,
     # where services/getty start. "login:" covers a serial getty if enabled.
-    -re {(?i)(runit: enter stage: 2|login:)} {
+    -re {(?i)(runit: enter stage: [^\r\n]*2|login:)} {
         send_user "\n\[qemu-verify] OK: reached runit stage 2 (userspace).\n"
         exit 0
     }

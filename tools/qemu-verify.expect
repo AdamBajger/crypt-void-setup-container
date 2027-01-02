@@ -1,0 +1,76 @@
+#!/usr/bin/expect -f
+# qemu-verify.expect — boot the produced (encrypted) image under OVMF, supply
+# the LUKS passphrase at every prompt, and confirm it reaches userspace.
+#
+# The image keeps /boot inside the LUKS volume with GRUB_ENABLE_CRYPTODISK=y,
+# so the passphrase is asked twice: once by GRUB (to read /boot) and again by
+# the dracut crypt module (to mount root). Success requires the installed
+# system to reach runit stage 2; reaching the *first* prompt alone
+# proves firmware -> GRUB -> cryptodisk works — the exact thing the container
+# build cannot demonstrate, but is no longer sufficient to pass.
+#
+# Env:
+#   QX_QEMU     full qemu command (OVMF, boot from the raw disk, serial stdio)
+#   QX_LOGFILE  serial session log
+#   QX_TIMEOUT  inactivity-timeout budget (seconds)
+#   QX_LUKS     LUKS passphrase to type at each prompt
+
+set qemu     $env(QX_QEMU)
+set logfile  $env(QX_LOGFILE)
+set total_to $env(QX_TIMEOUT)
+set luks     $env(QX_LUKS)
+
+log_file -a $logfile
+log_user 1
+
+eval spawn $qemu
+
+set saw_prompt 0
+set saw_init 0
+set sends 0
+
+set timeout $total_to
+expect {
+    # A passphrase prompt (GRUB's or dracut's). Answer it, but cap retries so a
+    # wrong passphrase can't loop forever.
+    -re {(?i)(enter passphrase|please enter passphrase|passphrase for)} {
+        set saw_prompt 1
+        incr sends
+        if {$sends > 6} {
+            send_user "\n\[qemu-verify] FAIL: passphrase prompt kept reappearing (wrong passphrase?)\n"
+            exit 3
+        }
+        sleep 1
+        send "$luks\r"
+        exp_continue
+    }
+    # Strict success: runit on the installed system finished stage 1 (core
+    # services: fsck, fstab mounts incl. the ESP, swap) and entered stage 2,
+    # where services/getty start. "login:" covers a serial getty if enabled.
+    -re {(?i)(runit: enter stage: [^\r\n]*2|login:)} {
+        send_user "\n\[qemu-verify] OK: reached runit stage 2 (userspace).\n"
+        exit 0
+    }
+    # Progress markers only (logged, not success): the installed system's init
+    # started, i.e. LUKS unlock + root mount worked.
+    -re {(?i)runit: [^\r\n]*booting} {
+        set saw_init 1
+        exp_continue
+    }
+    timeout {
+        if {$saw_init} {
+            send_user "\n\[qemu-verify] FAIL: init started but stage 2 not reached before idle timeout\n"
+            exit 4
+        }
+        if {$saw_prompt} {
+            send_user "\n\[qemu-verify] FAIL: passphrase sent but installed system never started init\n"
+            exit 4
+        }
+        send_user "\n\[qemu-verify] FAIL: never reached the LUKS passphrase prompt\n"
+        exit 2
+    }
+    eof {
+        send_user "\n\[qemu-verify] FAIL: VM exited before userspace (prompt seen: $saw_prompt, init seen: $saw_init)\n"
+        exit 2
+    }
+}

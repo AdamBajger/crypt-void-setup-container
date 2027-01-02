@@ -3,11 +3,17 @@ name: build-image-container
 on:
   push:
     branches: [main, master]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
+    inputs:
+      release:
+        description: 'Also publish the image as a GitHub (pre)release asset'
+        type: boolean
+        default: false
 
 permissions:
-  contents: read
+  contents: write   # needed only by the optional "Publish release" step
   actions: write
 
 concurrency:
@@ -21,11 +27,16 @@ defaults:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 120
+    env:
+      # Fallbacks are public, non-secret values: set repo secrets for a real install.
+      LUKS_PASSWORD: ${{ secrets.LUKS_PASSWORD || 'ci-luks-password-not-secret' }}
+      ROOT_PASSWORD: ${{ secrets.ROOT_PASSWORD || 'ci-root-password-not-secret' }}
+      USER_PASSWORD: ${{ secrets.USER_PASSWORD || 'ci-user-password-not-secret' }}
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install host dependencies
         run: |
@@ -40,10 +51,14 @@ jobs:
             sed \
             parted \
             file \
-            zstd
+            zstd \
+            qemu-system-x86 \
+            ovmf \
+            expect
+          if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; fi
 
       - name: Cache fetched binaries
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: binaries
           key: binaries-${{ runner.os }}-${{ hashFiles('tools/fetch-binaries.sh') }}
@@ -72,9 +87,9 @@ jobs:
             -v "$PWD/tools:/tools:ro" \
             -v "$PWD/output:/output" \
             --device /dev/loop-control \
-            -e LUKS_PASSWORD="${{ secrets.LUKS_PASSWORD || 'ci-luks-password-not-secret' }}" \
-            -e ROOT_PASSWORD="${{ secrets.ROOT_PASSWORD || 'ci-root-password-not-secret' }}" \
-            -e USER_PASSWORD="${{ secrets.USER_PASSWORD || 'ci-user-password-not-secret' }}" \
+            -e LUKS_PASSWORD \
+            -e ROOT_PASSWORD \
+            -e USER_PASSWORD \
             void-installer:ci 2>&1 | tee logs/installer.log
 
       - name: Locate produced image
@@ -104,19 +119,83 @@ jobs:
             exit 1
           fi
 
+      # Boots the exact image that gets published under OVMF (UEFI), types the
+      # LUKS passphrase at GRUB + dracut, and waits for userspace. The disk is
+      # attached with snapshot=on, so the image itself is left untouched.
+      - name: Boot-test image under QEMU/OVMF
+        run: |
+          bash tools/qemu-verify-boot.sh '${{ steps.locate.outputs.image }}' logs/verify-boot.log 300 "${LUKS_PASSWORD}"
+
       - name: Compress image with zstd
         run: |
           image='${{ steps.locate.outputs.image }}'
-          zstd -19 -T0 "${image}" -o "${image}.zst"
+          # -10 --long: ~3x faster than -19 on hosted runners, size within a few %.
+          zstd -10 --long=27 -T0 "${image}" -o "${image}.zst"
+          rm -f "${image}"
+          ( cd "$(dirname "${image}")" && sha256sum "$(basename "${image}").zst" ) | tee "${image}.zst.sha256"
           ls -lh "${image}.zst"
           echo "compressed=${image}.zst" >> "$GITHUB_ENV"
 
-      - name: Upload image and logs
-        uses: actions/upload-artifact@v4
+      # Uploaded unzipped (archive: false, upload-artifact v7+) so the download
+      # is the .img.zst itself, not a zip wrapping it.
+      - name: Upload image artifact
+        id: upload_image
+        uses: actions/upload-artifact@v7
         with:
-          name: void-image-container-${{ github.sha }}
-          path: |
-            ${{ env.compressed }}
-            logs/
+          path: ${{ env.compressed }}
+          archive: false
           retention-days: 14
           if-no-files-found: error
+
+      - name: Upload logs + checksum
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: void-image-container-logs-${{ github.sha }}
+          path: |
+            logs/
+            output/*.sha256
+          retention-days: 14
+          if-no-files-found: warn
+
+      - name: Job summary
+        run: |
+          # shellcheck disable=SC2016  # backticks below are literal markdown
+          {
+            echo "## Void Linux FDE image"
+            echo
+            echo "- Image: \`$(basename "${compressed}")\` ($(du -h "${compressed}" | cut -f1))"
+            echo "- SHA256: \`$(cut -d' ' -f1 "${compressed}.sha256")\`"
+            echo "- Download: ${{ steps.upload_image.outputs.artifact-url }}"
+            echo
+            echo 'Flash: `zstd -d --long=27 <file>.img.zst && sudo dd if=<file>.img of=/dev/sdX bs=4M status=progress conv=fsync`'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # Release assets are capped at 2 GiB each, so the image is split into
+      # parts; reassemble with `cat <name>.part-* > <name>`.
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          image="${compressed}"
+          name="$(basename "${image}")"
+          mkdir -p release
+          cp "${image}.sha256" release/
+          if [[ $(stat -c %s "${image}") -gt 2000000000 ]]; then
+            split -b 1900M -d -a 2 "${image}" "release/${name}.part-"
+          else
+            ln "${image}" release/
+          fi
+          ( cd release && sha256sum -- * > SHA256SUMS )
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            tag="${GITHUB_REF_NAME}"; flags=()
+          else
+            tag="image-${GITHUB_RUN_NUMBER}-${GITHUB_SHA::7}"; flags=(--prerelease --target "${GITHUB_SHA}")
+          fi
+          notes=$(printf '%s\n' \
+            "Void Linux KDE6 FDE (LUKS1+LVM) raw image built from ${GITHUB_SHA}." "" \
+            "If split: \`cat ${name}.part-* > ${name}\`, then \`sha256sum -c ${name}.sha256\`." \
+            "Decompress: \`zstd -d ${name}\`. Flash with dd after verifying the target device (lsblk).")
+          gh release create "${tag}" release/* "${flags[@]}" --title "Void FDE image ${tag}" --notes "${notes}"
+          echo "Release: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${tag}" >> "$GITHUB_STEP_SUMMARY"
